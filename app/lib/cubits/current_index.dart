@@ -2443,6 +2443,113 @@ class CurrentIndexCubit extends Cubit<CurrentIndex> {
       state.settingsCubit.getRemote(state.location.remote);
 
   final _savingLock = Lock();
+  Timer? _autosaveTimer;
+  int _autosaveRequestId = 0;
+
+  Iterable<Handler<dynamic>> _documentSaveHandlers() sync* {
+    yield state.handler;
+    if (state.temporaryHandler != null) {
+      yield state.temporaryHandler!;
+    }
+    yield* state.toggleableHandlers.values;
+  }
+
+  Future<void> _prepareHandlersForDocumentSave(DocumentBloc bloc) async {
+    final seen = <Handler<dynamic>>[];
+    for (final handler in _documentSaveHandlers()) {
+      if (seen.contains(handler)) continue;
+      seen.add(handler);
+      await handler.prepareForDocumentSave(bloc);
+    }
+  }
+
+  bool _hasPendingDocumentMutations() {
+    final seen = <Handler<dynamic>>[];
+    for (final handler in _documentSaveHandlers()) {
+      if (seen.contains(handler)) continue;
+      seen.add(handler);
+      if (handler.hasPendingDocumentMutations) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void _clearDelayedSaveFlag() {
+    if (isClosed || !state.isSaveDelayed) return;
+    emit(state.copyWith(isSaveDelayed: false));
+  }
+
+  void _cancelScheduledAutosave({bool clearFlag = true}) {
+    _autosaveTimer?.cancel();
+    _autosaveTimer = null;
+    _autosaveRequestId++;
+    if (clearFlag) {
+      _clearDelayedSaveFlag();
+    }
+  }
+
+  Future<bool> _waitForAutosaveSafeWindow(
+    DocumentBloc bloc,
+    int requestId,
+  ) async {
+    while (!isClosed && requestId == _autosaveRequestId) {
+      if (state.pointers.isEmpty) {
+        await _prepareHandlersForDocumentSave(bloc);
+        if (isClosed || requestId != _autosaveRequestId) {
+          return false;
+        }
+        if (state.pointers.isEmpty && !_hasPendingDocumentMutations()) {
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+          if (isClosed || requestId != _autosaveRequestId) {
+            return false;
+          }
+          if (state.pointers.isEmpty && !_hasPendingDocumentMutations()) {
+            return true;
+          }
+        }
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+    }
+    return false;
+  }
+
+  AssetLocation _scheduleAutosave(
+    DocumentBloc bloc, {
+    AssetLocation? location,
+    required int seconds,
+    bool force = false,
+  }) {
+    final requestId = ++_autosaveRequestId;
+    _autosaveTimer?.cancel();
+    emit(state.copyWith(isSaveDelayed: true));
+    _autosaveTimer = Timer(Duration(seconds: seconds), () {
+      unawaited(
+        _performScheduledAutosave(
+          bloc,
+          requestId,
+          location: location,
+          force: force,
+        ),
+      );
+    });
+    return state.location;
+  }
+
+  Future<void> _performScheduledAutosave(
+    DocumentBloc bloc,
+    int requestId, {
+    AssetLocation? location,
+    bool force = false,
+  }) async {
+    final isReady = await _waitForAutosaveSafeWindow(bloc, requestId);
+    if (!isReady || isClosed || requestId != _autosaveRequestId) {
+      return;
+    }
+    _autosaveTimer = null;
+    _clearDelayedSaveFlag();
+    await save(bloc, location: location, force: force, isAutosave: false);
+  }
 
   Future<AssetLocation> save(
     DocumentBloc bloc, {
@@ -2450,6 +2557,9 @@ class CurrentIndexCubit extends Cubit<CurrentIndex> {
     bool force = false,
     bool isAutosave = false,
   }) async {
+    if (!isAutosave) {
+      _cancelScheduledAutosave();
+    }
     final absolute = state.absolute;
     if (!force &&
         (state.saved == SaveState.saved ||
@@ -2458,9 +2568,6 @@ class CurrentIndexCubit extends Cubit<CurrentIndex> {
     }
     if (state.networkingService.isClient) {
       return AssetLocation.empty;
-    }
-    if (state.isSaveDelayed && isAutosave) {
-      return state.location;
     }
     final storage = getRemoteStorage();
     final fileSystem = bloc.state.fileSystem.buildDocumentSystem(storage);
@@ -2477,14 +2584,26 @@ class CurrentIndexCubit extends Cubit<CurrentIndex> {
             ? state.settingsCubit.state.pdfDirectEditAutosaveDelaySeconds
             : state.settingsCubit.state.autosaveDelaySeconds,
       );
-      emit(state.copyWith(isSaveDelayed: true));
-      await Future.delayed(Duration(seconds: seconds));
-      if (!state.isSaveDelayed) {
-        return state.location;
-      }
+      return _scheduleAutosave(
+        bloc,
+        location: location,
+        seconds: seconds,
+        force: force,
+      );
     }
     return _savingLock.synchronized(() async {
       var current = location ?? state.location;
+      if (isClosed) {
+        return current;
+      }
+      if (state.pointers.isEmpty) {
+        await _prepareHandlersForDocumentSave(bloc);
+        while (!isClosed &&
+            state.pointers.isEmpty &&
+            _hasPendingDocumentMutations()) {
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+        }
+      }
       if (isClosed) {
         return current;
       }
@@ -2583,6 +2702,7 @@ class CurrentIndexCubit extends Cubit<CurrentIndex> {
     _transformSubscription?.cancel();
     _transformDebounceTimer?.cancel();
     _networkingDebounceTimer?.cancel();
+    _autosaveTimer?.cancel();
     if (!state.networkingService.isClosed) {
       await state.networkingService.close();
     }

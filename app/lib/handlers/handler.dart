@@ -271,6 +271,10 @@ abstract class Handler<T> {
 
   FutureOr<void> resetInput(DocumentBloc bloc) {}
 
+  FutureOr<void> prepareForDocumentSave(DocumentBloc bloc) {}
+
+  bool get hasPendingDocumentMutations => false;
+
   ToolStatus getStatus(DocumentBloc bloc) => ToolStatus.normal;
 
   PhosphorIconData? getIcon(DocumentBloc bloc) => null;

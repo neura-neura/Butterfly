@@ -49,6 +49,16 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
     lastPosit = null;
   }
 
+  @override
+  Future<void> prepareForDocumentSave(DocumentBloc bloc) async {
+    if (elements.isEmpty) return;
+    await submitElements(bloc, elements.keys.toList());
+  }
+
+  @override
+  bool get hasPendingDocumentMutations =>
+      elements.isNotEmpty || _submittedElements.isNotEmpty;
+
   // Handle the pointer release event.
   @override
   void onPointerUp(PointerUpEvent event, EventContext context) {
